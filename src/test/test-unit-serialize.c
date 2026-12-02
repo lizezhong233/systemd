@@ -1,9 +1,17 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
+#include <sys/socket.h>
+
+#include "fd-util.h"
+#include "fdset.h"
+#include "fileio.h"
 #include "manager.h"
 #include "rm-rf.h"
+#include "serialize.h"
 #include "service.h"
+#include "strv.h"
 #include "tests.h"
+#include "unit-serialize.h"
 
 static char *runtime_dir = NULL;
 
@@ -49,6 +57,51 @@ TEST(deserialize_exec_command) {
         test_deserialize_exec_command_one(m, "control-command", "ExecStart s /bad/id x y z", -EINVAL);
         test_deserialize_exec_command_one(m, "control-command", "ExecStart 11", -EINVAL);
         test_deserialize_exec_command_one(m, "control-command", "ExecWhat 11 /a/b c d e", -EINVAL);
+}
+
+TEST(timeout_extension) {
+        _cleanup_(manager_freep) Manager *m = NULL;
+        _cleanup_(unit_freep) Unit *u = NULL;
+        _cleanup_fdset_free_ FDSet *fds = NULL;
+        usec_t deadline;
+
+        ASSERT_OK(manager_new(RUNTIME_SCOPE_USER, MANAGER_TEST_RUN_MINIMAL | MANAGER_TEST_DONT_OPEN_EXECUTOR, &m));
+        _cleanup_(manager_reloading_stopp) _unused_ Manager *reloading = manager_reloading_start(m);
+        ASSERT_NOT_NULL(fds = fdset_new());
+        ASSERT_OK(unit_new_for_name(m, sizeof(Service), "test.service", &u));
+        dual_timestamp_now(&u->state_change_timestamp);
+        SERVICE(u)->deserialized_state = SERVICE_START;
+        SERVICE(u)->timeout_start_usec = USEC_PER_SEC;
+        ASSERT_OK(unit_coldplug(u));
+        ASSERT_OK(sd_event_source_get_time(SERVICE(u)->timer_event_source, &deadline));
+
+        /* First restore an unextended timeout, then restore the same extension twice. */
+        for (unsigned i = 0; i < 3; i++) {
+                _cleanup_fclose_ FILE *f = NULL;
+                usec_t restored;
+
+                if (i == 1) {
+                        usec_t original = deadline;
+                        SERVICE(u)->notify_access = NOTIFY_ALL;
+                        service_vtable.notify_message(u, &PIDREF_MAKE_FROM_PID(getpid()), &(struct ucred) {},
+                                                      STRV_MAKE("EXTEND_TIMEOUT_USEC=5000000"), fds);
+                        ASSERT_OK(sd_event_source_get_time(SERVICE(u)->timer_event_source, &deadline));
+                        ASSERT_GT(deadline, original);
+                }
+
+                ASSERT_OK(open_serialization_file("test-timeout", &f));
+                ASSERT_OK(unit_serialize_state(u, f, fds, /* switching_root= */ false));
+                ASSERT_OK(finish_serialization_file(f));
+                ASSERT_GT(read_line(f, LONG_LINE_MAX, /* ret= */ NULL), 0); /* Unit name */
+                u = unit_free(u);
+
+                ASSERT_OK(unit_new_for_name(m, sizeof(Service), "test.service", &u));
+                SERVICE(u)->timeout_start_usec = USEC_PER_SEC;
+                ASSERT_OK(unit_deserialize_state(u, f, fds));
+                ASSERT_OK(unit_coldplug(u));
+                ASSERT_OK(sd_event_source_get_time(SERVICE(u)->timer_event_source, &restored));
+                ASSERT_EQ(restored, deadline);
+        }
 }
 
 static int intro(void) {

@@ -422,7 +422,7 @@ static usec_t service_restart_usec_next_jittered(const Service *s) {
         return usec_add(service_restart_usec_next(s), s->restart_randomized_delay_chosen_usec);
 }
 
-static void service_extend_event_source_timeout(Service *s, sd_event_source *source, usec_t extended) {
+static bool service_extend_event_source_timeout(Service *s, sd_event_source *source, usec_t extended) {
         usec_t current;
         int r;
 
@@ -431,19 +431,19 @@ static void service_extend_event_source_timeout(Service *s, sd_event_source *sou
         /* Extends the specified event source timer to at least the specified time, unless it is already later
          * anyway. */
 
-        if (!source)
-                return;
+        if (sd_event_source_get_enabled(source, /* ret= */ NULL) <= 0)
+                return false;
 
         r = sd_event_source_get_time(source, &current);
         if (r < 0) {
                 const char *desc = NULL;
                 (void) sd_event_source_get_description(source, &desc);
                 log_unit_warning_errno(UNIT(s), r, "Failed to retrieve timeout time for event source '%s', ignoring: %m", strna(desc));
-                return;
+                return false;
         }
 
         if (current >= extended) /* Current timeout is already longer, ignore this. */
-                return;
+                return false;
 
         r = sd_event_source_set_time(source, extended);
         if (r < 0) {
@@ -451,6 +451,7 @@ static void service_extend_event_source_timeout(Service *s, sd_event_source *sou
                 (void) sd_event_source_get_description(source, &desc);
                 log_unit_warning_errno(UNIT(s), r, "Failed to set timeout time for event source '%s', ignoring: %m", strna(desc));
         }
+        return r >= 0;
 }
 
 static void service_extend_timeout(Service *s, usec_t extend_timeout_usec) {
@@ -463,8 +464,9 @@ static void service_extend_timeout(Service *s, usec_t extend_timeout_usec) {
 
         extended = usec_add(now(CLOCK_MONOTONIC), extend_timeout_usec);
 
-        service_extend_event_source_timeout(s, s->timer_event_source, extended);
-        service_extend_event_source_timeout(s, s->watchdog_event_source, extended);
+        if (service_extend_event_source_timeout(s, s->timer_event_source, extended))
+                s->timeout_extension_monotonic = extended;
+        (void) service_extend_event_source_timeout(s, s->watchdog_event_source, extended);
 }
 
 static void service_reset_watchdog(Service *s) {
@@ -1041,9 +1043,14 @@ static usec_t service_running_timeout(Service *s) {
 }
 
 static int service_arm_timer(Service *s, bool relative, usec_t usec) {
+        int r;
+
         assert(s);
 
-        return unit_arm_timer(UNIT(s), &s->timer_event_source, relative, usec, service_dispatch_timer);
+        r = unit_arm_timer(UNIT(s), &s->timer_event_source, relative, usec, service_dispatch_timer);
+        if (r >= 0)
+                s->timeout_extension_monotonic = 0;
+        return r;
 }
 
 static int service_verify(Service *s) {
@@ -1682,8 +1689,10 @@ static void service_set_state(Service *s, ServiceState state) {
                     SERVICE_STOP, SERVICE_STOP_WATCHDOG, SERVICE_STOP_SIGTERM, SERVICE_STOP_SIGKILL, SERVICE_STOP_POST,
                     SERVICE_FINAL_WATCHDOG, SERVICE_FINAL_SIGTERM, SERVICE_FINAL_SIGKILL,
                     SERVICE_AUTO_RESTART,
-                    SERVICE_CLEANING))
+                    SERVICE_CLEANING)) {
                 s->timer_event_source = sd_event_source_disable_unref(s->timer_event_source);
+                s->timeout_extension_monotonic = 0;
+        }
 
         if (state != SERVICE_RUNNING_REVALIDATING)
                 s->bus_name_grace_event_source = sd_event_source_disable_unref(s->bus_name_grace_event_source);
@@ -1797,7 +1806,9 @@ static int service_coldplug(Unit *u) {
         if (s->deserialized_state == s->state)
                 return 0;
 
-        r = service_arm_timer(s, /* relative= */ false, service_coldplug_timeout(s));
+        /* Keep the accepted EXTEND_TIMEOUT_USEC= deadline across repeated reexecs. */
+        r = unit_arm_timer(u, &s->timer_event_source, /* relative= */ false,
+                           s->timeout_extension_monotonic ?: service_coldplug_timeout(s), service_dispatch_timer);
         if (r < 0)
                 return r;
 
@@ -4004,6 +4015,9 @@ static int service_serialize(Unit *u, FILE *f, FDSet *fds) {
         (void) serialize_item(f, "status-bus-error", s->status_bus_error);
         (void) serialize_item(f, "status-varlink-error", s->status_varlink_error);
 
+        if (s->timeout_extension_monotonic > 0)
+                (void) serialize_item_format(f, "timeout-extension-monotonic", USEC_FMT, s->timeout_extension_monotonic);
+
         (void) serialize_dual_timestamp(f, "watchdog-timestamp", &s->watchdog_timestamp);
 
         (void) serialize_usec(f, "watchdog-original-usec", s->watchdog_original_usec);
@@ -4444,7 +4458,9 @@ static int service_deserialize_item(Unit *u, const char *key, const char *value,
                 if (free_and_strdup(&s->status_varlink_error, value) < 0)
                         log_oom_debug();
 
-        } else if (streq(key, "watchdog-timestamp"))
+        } else if (streq(key, "timeout-extension-monotonic"))
+                (void) deserialize_usec(value, &s->timeout_extension_monotonic);
+        else if (streq(key, "watchdog-timestamp"))
                 (void) deserialize_dual_timestamp(value, &s->watchdog_timestamp);
         else if (streq(key, "watchdog-original-usec"))
                 (void) deserialize_usec(value, &s->watchdog_original_usec);

@@ -235,6 +235,7 @@ typedef struct Service {
         int status_errno;
 
         sd_event_source *timer_event_source;
+        usec_t timeout_extension_monotonic; /* Absolute deadline of the current service timer, or 0 if not extended */
         PathSpec *pid_file_pathspec;
 
         NotifyAccess notify_access;
