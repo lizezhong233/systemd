@@ -42,7 +42,7 @@ static int resize_crypt_luks_device(dev_t devno, const char *fstype, dev_t main_
         uint64_t size;
         int r;
 
-        r = dlopen_cryptsetup(LOG_WARNING);
+        r = cryptsetup_init(LOG_WARNING);
         if (r < 0)
                 return r;
 

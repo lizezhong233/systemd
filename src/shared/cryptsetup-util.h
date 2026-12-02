@@ -100,7 +100,11 @@ int cryptsetup_get_volume_key_id(struct crypt_device *cd, const char *volume_nam
                                  size_t volume_key_size,  char **ret);
 #endif
 
+/* Token plugins share libcryptsetup with their caller and must preserve its process-wide settings. */
 int dlopen_cryptsetup(int log_level) _dlopen_loader_;
+
+/* Load libcryptsetup and configure its process-wide defaults for a systemd program. */
+int cryptsetup_init(int log_level);
 
 int cryptsetup_token_parse_common(sd_json_variant *v, const char **ret_type, int **ret_keyslots, size_t *ret_n_keyslots);
 int cryptsetup_get_keyslot_from_token(sd_json_variant *v);

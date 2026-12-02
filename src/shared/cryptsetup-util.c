@@ -107,17 +107,9 @@ static void cryptsetup_log_glue(int level, const char *msg, void *usrptr) {
 }
 
 void cryptsetup_enable_logging(struct crypt_device *cd) {
-        /* It's OK to call this with a NULL parameter, in which case libcryptsetup will set the default log
-         * function.
-         *
-         * Note that this is also called from dlopen_cryptsetup(), which we call here too. Sounds like an
-         * endless loop, but isn't because we break it via the check for 'cryptsetup_dl' early in
-         * dlopen_cryptsetup(). */
-
+        /* Passing NULL sets the process-wide default log callback. */
         if (dlopen_cryptsetup(LOG_DEBUG) < 0)
-                return; /* If this fails, let's gracefully ignore the issue, this is just debug logging after
-                         * all, and if this failed we already generated a debug log message that should help
-                         * to track things down. */
+                return;
 
         sym_crypt_set_log_callback(cd, cryptsetup_log_glue, /* usrptr= */ NULL);
         sym_crypt_set_debug_level(DEBUG_LOGGING ? CRYPT_DEBUG_ALL : CRYPT_DEBUG_NONE);
@@ -352,6 +344,25 @@ int dlopen_cryptsetup(int log_level) {
         DLSYM_OPTIONAL(cryptsetup_dl, crypt_set_keyring_to_link);
         DLSYM_OPTIONAL(cryptsetup_dl, crypt_token_set_external_path);
 
+        return 1;
+#else
+        return log_full_errno(log_level, SYNTHETIC_ERRNO(EOPNOTSUPP),
+                              "libcryptsetup support is not compiled in.");
+#endif
+}
+
+int cryptsetup_init(int log_level) {
+        int r;
+
+        r = dlopen_cryptsetup(log_level);
+        if (r < 0)
+                return r;
+
+#if HAVE_LIBCRYPTSETUP
+        static bool initialized = false;
+        if (initialized)
+                return 0;
+
         /* Redirect the default logging calls of libcryptsetup to our own logging infra. (Note that
          * libcryptsetup also maintains per-"struct crypt_device" log functions, which we'll also set
          * whenever allocating a "struct crypt_device" context. Why set both? To be defensive: maybe some
@@ -368,11 +379,9 @@ int dlopen_cryptsetup(int log_level) {
                         log_debug_errno(r, "Failed to set the libcryptsetup external token path to '%s', ignoring: %m", e);
         }
 
-        return 1;
-#else
-        return log_full_errno(log_level, SYNTHETIC_ERRNO(EOPNOTSUPP),
-                              "libcryptsetup support is not compiled in.");
+        initialized = true;
 #endif
+        return 1;
 }
 
 typedef struct CryptsetupTokenKeyslots {

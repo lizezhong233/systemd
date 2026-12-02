@@ -233,6 +233,10 @@ if [[ -d /usr/lib/softhsm/tokens ]]; then
     export SOFTHSM2_CONF="/etc/softhsm2.conf"
 
     PIN="1234" systemd-cryptenroll --pkcs11-token-uri="pkcs11:token=TestToken;object=RSATestKey" --unlock-key-file="$IMAGE_EMPTY_KEYFILE" "$IMAGE_EMPTY"
+    # Both the plugin's token details and cryptsetup's subsequent digest section belong on stdout.
+    LC_ALL=C cryptsetup luksDump "$IMAGE_EMPTY" >"$WORKDIR/luks-dump"
+    grep -F 'pkcs11-uri: pkcs11:' "$WORKDIR/luks-dump"
+    grep -Fx 'Digests:' "$WORKDIR/luks-dump"
     cryptsetup_start_and_check empty_pkcs11_auto
     cryptsetup luksKillSlot -q "$IMAGE_EMPTY" 2
     cryptsetup token remove --token-id 0 "$IMAGE_EMPTY"
