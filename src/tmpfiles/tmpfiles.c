@@ -2548,7 +2548,8 @@ static int create_device(
         if (fstat(fd, &st) < 0)
                 return log_error_errno(errno, "Failed to fstat(%s): %m", i->path);
 
-        if (((st.st_mode ^ file_type) & S_IFMT) != 0) {
+        if ((st.st_mode & S_IFMT) != file_type ||
+            (i->append_or_force && st.st_rdev != i->major_minor)) {
 
                 if (i->append_or_force) {
                         fd = safe_close(fd);
@@ -2576,13 +2577,13 @@ static int create_device(
                         if (fd < 0)
                                 return log_error_errno(fd, "Failed to open device node we just created '%s': %m", i->path);
 
-                        /* Validate type before change ownership below */
+                        /* Validate the type and device number before changing ownership below. */
                         if (fstat(fd, &st) < 0)
                                 return log_error_errno(errno, "Failed to fstat(%s): %m", i->path);
 
-                        if (((st.st_mode ^ file_type) & S_IFMT) != 0)
+                        if ((st.st_mode & S_IFMT) != file_type || st.st_rdev != i->major_minor)
                                 return log_error_errno(SYNTHETIC_ERRNO(EBADF),
-                                                       "Device node we just created is not a device node, refusing.");
+                                                       "Device node '%s' does not match the requested type or device number, refusing.", i->path);
 
                         creation = CREATION_FORCE;
                 } else {
